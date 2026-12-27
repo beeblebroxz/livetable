@@ -199,6 +199,8 @@ has no previous generation.
 Supported node kinds:
 
 - `filter`: one non-empty expression in the same syntax as `filter_expr`.
+  Parentheses and `NOT` may nest up to 128 levels; deeper ones get a
+  `ViewError`.
 - `sort`: one or more `{column, descending}` keys.
 - `group`: one or more `group_by` columns and aggregate specs.
 

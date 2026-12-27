@@ -131,6 +131,27 @@ workloads. LiveTable's strengths are stable typed storage, row-level access,
 and incremental view maintenance rather than replacing every vectorized pandas
 operation.
 
+### Live Python filters: callable against expression (2026-12-27)
+
+`benchmarks/python_filter_benchmark.py` times `table.filter()` with a lambda and
+with the equivalent expression string: building the view, and `tick()` after
+value edits. More than 256 edits rebuild the view.
+
+One FLOAT64 comparison over 200,000 rows, 80% matching, medians of 15, in ms
+(the first of two runs). Environment: release wheel, Python 3.13.18, rustc
+1.97.0, shared 4-vCPU Intel Xeon 2.30 GHz Linux cloud container.
+
+| Operation | Callable, before | Callable | Expression |
+|---|---|---|---|
+| Build | 160.6 | 161.6 | 3.7 |
+| `tick()`, 1 edit | 0.001 | 0.001 | 0.001 |
+| `tick()`, 256 edits | 1.66 | 1.67 | 0.19 |
+| `tick()`, 257 edits (rebuild) | 133.6 | 134.7 | 3.9 |
+
+"Before" is the build without expression filters. In the second run the callable
+build and rebuild were 8% slower than before (177 and 149 ms), on a shared
+machine.
+
 ## Complexity expectations
 
 | Operation | Expected complexity |

@@ -8,8 +8,12 @@
 //! - `value IS NULL`
 //! - `value IS NOT NULL`
 
-use crate::column::ColumnValue;
+use crate::column::{ColumnType, ColumnValue};
 use std::collections::HashMap;
+
+/// Deepest nesting of parentheses and NOTs that `parse_expr` accepts. Each
+/// level recurses in the parser, so unbounded input would overflow the stack.
+pub const MAX_EXPR_NESTING: usize = 128;
 
 /// A parsed expression that can be evaluated against a row.
 #[derive(Debug, Clone)]
@@ -270,17 +274,41 @@ impl Lexer {
     }
 }
 
+/// Join a non-empty chain of terms into a balanced tree, keeping their order.
+/// Evaluating or dropping a tree recurses to its depth, so a left-deep one
+/// would overflow the stack on a long generated chain. AND and OR are
+/// associative, and short-circuiting still runs left to right.
+fn balanced(mut terms: Vec<Expr>, join: fn(Box<Expr>, Box<Expr>) -> Expr) -> Expr {
+    while terms.len() > 1 {
+        let mut pairs = Vec::with_capacity(terms.len().div_ceil(2));
+        let mut rest = terms.into_iter();
+        while let Some(left) = rest.next() {
+            pairs.push(match rest.next() {
+                Some(right) => join(Box::new(left), Box::new(right)),
+                None => left,
+            });
+        }
+        terms = pairs;
+    }
+    terms.pop().expect("a chain has at least one term")
+}
+
 /// Parser for building expression AST
 struct Parser {
     lexer: Lexer,
     current: Token,
+    nesting: usize,
 }
 
 impl Parser {
     fn new(input: &str) -> Result<Self, String> {
         let mut lexer = Lexer::new(input);
         let current = lexer.next_token()?;
-        Ok(Parser { lexer, current })
+        Ok(Parser {
+            lexer,
+            current,
+            nesting: 0,
+        })
     }
 
     fn advance(&mut self) -> Result<(), String> {
@@ -296,6 +324,18 @@ impl Parser {
         }
     }
 
+    /// Enter one level of parentheses or NOT. The caller leaves it by
+    /// decrementing `nesting`; an error abandons the parser.
+    fn enter(&mut self) -> Result<(), String> {
+        self.nesting += 1;
+        if self.nesting > MAX_EXPR_NESTING {
+            return Err(format!(
+                "Expression is nested more than {MAX_EXPR_NESTING} levels deep"
+            ));
+        }
+        Ok(())
+    }
+
     /// Parse a full expression
     fn parse(&mut self) -> Result<Expr, String> {
         self.parse_or()
@@ -303,35 +343,31 @@ impl Parser {
 
     /// Parse OR expressions (lowest precedence)
     fn parse_or(&mut self) -> Result<Expr, String> {
-        let mut left = self.parse_and()?;
-
+        let mut terms = vec![self.parse_and()?];
         while self.current == Token::Or {
             self.advance()?;
-            let right = self.parse_and()?;
-            left = Expr::Or(Box::new(left), Box::new(right));
+            terms.push(self.parse_and()?);
         }
-
-        Ok(left)
+        Ok(balanced(terms, Expr::Or))
     }
 
     /// Parse AND expressions
     fn parse_and(&mut self) -> Result<Expr, String> {
-        let mut left = self.parse_not()?;
-
+        let mut terms = vec![self.parse_not()?];
         while self.current == Token::And {
             self.advance()?;
-            let right = self.parse_not()?;
-            left = Expr::And(Box::new(left), Box::new(right));
+            terms.push(self.parse_not()?);
         }
-
-        Ok(left)
+        Ok(balanced(terms, Expr::And))
     }
 
     /// Parse NOT expressions
     fn parse_not(&mut self) -> Result<Expr, String> {
         if self.current == Token::Not {
+            self.enter()?;
             self.advance()?;
             let expr = self.parse_not()?;
+            self.nesting -= 1;
             Ok(Expr::Not(Box::new(expr)))
         } else {
             self.parse_comparison()
@@ -342,9 +378,11 @@ impl Parser {
     fn parse_comparison(&mut self) -> Result<Expr, String> {
         // Handle parentheses
         if self.current == Token::LParen {
+            self.enter()?;
             self.advance()?;
             let expr = self.parse()?;
             self.expect(&Token::RParen)?;
+            self.nesting -= 1;
             return Ok(expr);
         }
 
@@ -405,7 +443,8 @@ impl Parser {
     }
 }
 
-/// Parse an expression string into an Expr AST.
+/// Parse an expression string into an Expr AST. Input beyond
+/// `MAX_EXPR_NESTING` is an error.
 pub fn parse_expr(input: &str) -> Result<Expr, String> {
     let mut parser = Parser::new(input)?;
     let expr = parser.parse()?;
@@ -419,6 +458,77 @@ pub fn parse_expr(input: &str) -> Result<Expr, String> {
     }
 
     Ok(expr)
+}
+
+/// Reject an expression that cannot mean what it says over `columns`: a column
+/// that does not exist, or a comparison `compare_values` always answers false.
+/// Evaluation treats both as "no match", which a live view would hide forever.
+/// A column of unknown type (`None`) gets the name and NULL checks only.
+pub fn check_expr(expr: &Expr, columns: &[(String, Option<ColumnType>)]) -> Result<(), String> {
+    let find = |name: &str| {
+        columns
+            .iter()
+            .find(|(column, _)| column == name)
+            .map(|(_, column_type)| *column_type)
+            .ok_or_else(|| {
+                let available: Vec<&str> = columns.iter().map(|(c, _)| c.as_str()).collect();
+                format!(
+                    "Column '{name}' not found; available columns: {}",
+                    available.join(", ")
+                )
+            })
+    };
+    match expr {
+        Expr::Compare { column, op, value } => check_comparison(column, find(column)?, op, value),
+        Expr::IsNull { column } | Expr::IsNotNull { column } => find(column).map(|_| ()),
+        Expr::And(left, right) | Expr::Or(left, right) => {
+            check_expr(left, columns)?;
+            check_expr(right, columns)
+        }
+        Expr::Not(inner) => check_expr(inner, columns),
+    }
+}
+
+fn check_comparison(
+    column: &str,
+    column_type: Option<ColumnType>,
+    op: &CompareOp,
+    value: &LiteralValue,
+) -> Result<(), String> {
+    let literal = match value {
+        LiteralValue::Null => {
+            return Err(format!(
+                "Comparing column '{column}' with NULL never matches; \
+                 use IS NULL or IS NOT NULL"
+            ))
+        }
+        LiteralValue::Int(_) | LiteralValue::Float(_) => "a number",
+        LiteralValue::String(_) => "a string",
+        LiteralValue::Bool(_) => "a boolean",
+    };
+    let Some(column_type) = column_type else {
+        return Ok(());
+    };
+    match (column_type, value) {
+        (
+            ColumnType::Int32 | ColumnType::Int64 | ColumnType::Float32 | ColumnType::Float64,
+            LiteralValue::Int(_) | LiteralValue::Float(_),
+        )
+        | (ColumnType::String, LiteralValue::String(_)) => Ok(()),
+        (ColumnType::Bool, LiteralValue::Bool(_)) => match op {
+            CompareOp::Eq | CompareOp::Ne => Ok(()),
+            _ => Err(format!(
+                "Boolean column '{column}' supports only = and != comparisons"
+            )),
+        },
+        (ColumnType::Date | ColumnType::DateTime, _) => Err(format!(
+            "Column '{column}' has type {column_type:?}, which expressions cannot compare; \
+             use a Python callable instead"
+        )),
+        _ => Err(format!(
+            "Column '{column}' has type {column_type:?} and cannot be compared with {literal}"
+        )),
+    }
 }
 
 /// Evaluate an expression against a row.
@@ -649,5 +759,169 @@ mod tests {
             "Expected parse error for overflowing negative integer, got Ok({:?})",
             result
         );
+    }
+
+    #[test]
+    fn limits_nesting() {
+        let nested = |open: &str, close: &str, n: usize| {
+            format!("{}id == 1{}", open.repeat(n), close.repeat(n))
+        };
+        for (open, close) in [("(", ")"), ("NOT ", ""), ("!", "")] {
+            assert!(parse_expr(&nested(open, close, MAX_EXPR_NESTING)).is_ok());
+            let error = parse_expr(&nested(open, close, MAX_EXPR_NESTING + 1)).unwrap_err();
+            assert!(error.contains("nested"), "{error}");
+        }
+        // Mixed kinds share one limit: each repeat is two levels.
+        assert!(parse_expr(&nested("NOT (", ")", MAX_EXPR_NESTING / 2)).is_ok());
+        assert!(parse_expr(&nested("NOT (", ")", MAX_EXPR_NESTING / 2 + 1)).is_err());
+        // Siblings do not add up.
+        let siblings = vec!["(id == 1)"; MAX_EXPR_NESTING * 2].join(" OR ");
+        assert!(parse_expr(&siblings).is_ok());
+    }
+
+    #[test]
+    fn long_and_deep_expressions_fit_a_small_stack() {
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                let row = make_row();
+                let columns = [("id".to_string(), Some(ColumnType::Int32))];
+                let wide = vec!["id == 0"; 100_000].join(" OR ");
+                let deep = format!(
+                    "{}id == 0{}",
+                    "NOT (".repeat(MAX_EXPR_NESTING / 2),
+                    ")".repeat(MAX_EXPR_NESTING / 2)
+                );
+                for input in [wide, deep] {
+                    let expr = parse_expr(&input).unwrap();
+                    check_expr(&expr, &columns).unwrap();
+                    assert!(!eval_expr(&expr, &row));
+                    assert!(!eval_expr_fast(&expr, &|c: &str| row.get(c).cloned()));
+                    assert_eq!(extract_columns(&expr), ["id"]);
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn long_chains_keep_order_and_precedence() {
+        fn leaves(expr: &Expr, out: &mut Vec<String>) {
+            match expr {
+                Expr::And(left, right) | Expr::Or(left, right) => {
+                    leaves(left, out);
+                    leaves(right, out);
+                }
+                Expr::Compare { column, .. } => out.push(column.clone()),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        for n in 1..=17 {
+            let names: Vec<String> = (0..n).map(|i| format!("c{i}")).collect();
+            for join in [" AND ", " OR "] {
+                let input: Vec<String> = names.iter().map(|c| format!("{c} = 1")).collect();
+                let expr = parse_expr(&input.join(join)).unwrap();
+                let mut order = Vec::new();
+                leaves(&expr, &mut order);
+                assert_eq!(order, names);
+                // Exactly one term differs from the rest, at every position.
+                for odd in 0..n {
+                    let is_and = join == " AND ";
+                    let row: HashMap<_, _> = (0..n)
+                        .map(|i| {
+                            let one = (i == odd) != is_and;
+                            (format!("c{i}"), ColumnValue::Int32(i32::from(one)))
+                        })
+                        .collect();
+                    assert_eq!(eval_expr(&expr, &row), !is_and, "{n} terms, odd {odd}");
+                }
+            }
+        }
+        let row = make_row();
+        let mixed = parse_expr("id = 1 OR id = 2 AND id = 3 OR id = 4").unwrap();
+        assert!(eval_expr(&mixed, &row));
+    }
+
+    #[test]
+    fn check_reports_unknown_columns_and_null_comparisons() {
+        let columns = [
+            ("id".to_string(), Some(ColumnType::Int32)),
+            ("day".to_string(), Some(ColumnType::Date)),
+            ("dynamic".to_string(), None),
+        ];
+        let check = |input: &str| check_expr(&parse_expr(input).unwrap(), &columns);
+        for ok in ["id > 1", "day IS NULL", "dynamic = 'x' OR dynamic > 1"] {
+            assert_eq!(check(ok), Ok(()), "{ok}");
+        }
+        for (bad, part) in [
+            ("idd > 1", "available columns: id, day, dynamic"),
+            ("idd IS NULL", "'idd' not found"),
+            ("idd IS NOT NULL", "'idd' not found"),
+            ("id > 1 AND NOT (id < 5 OR idd = 1)", "'idd' not found"),
+            ("id = NULL", "IS NULL"),
+            ("dynamic != NULL", "IS NULL"),
+            ("day > '2024-01-01'", "callable"),
+        ] {
+            let error = check(bad).unwrap_err();
+            assert!(error.contains(part), "{bad}: {error}");
+        }
+    }
+
+    /// The check rejects exactly the comparisons that can never be true.
+    #[test]
+    fn check_agrees_with_evaluation() {
+        use ColumnValue as V;
+        let samples = [
+            (
+                ColumnType::Int32,
+                vec![V::Int32(0), V::Int32(1), V::Int32(2)],
+            ),
+            (
+                ColumnType::Int64,
+                vec![V::Int64(0), V::Int64(1), V::Int64(2)],
+            ),
+            (
+                ColumnType::Float32,
+                vec![V::Float32(0.0), V::Float32(1.0), V::Float32(2.0)],
+            ),
+            (
+                ColumnType::Float64,
+                vec![V::Float64(0.0), V::Float64(1.0), V::Float64(2.0)],
+            ),
+            (
+                ColumnType::String,
+                ["a", "b", "c"].map(|s| V::String(s.to_string())).to_vec(),
+            ),
+            (ColumnType::Bool, vec![V::Bool(false), V::Bool(true)]),
+            (ColumnType::Date, vec![V::Date(0), V::Date(1), V::Date(2)]),
+            (
+                ColumnType::DateTime,
+                vec![V::DateTime(0), V::DateTime(1), V::DateTime(2)],
+            ),
+        ];
+        let literals = [
+            LiteralValue::Int(1),
+            LiteralValue::Float(1.0),
+            LiteralValue::String("b".to_string()),
+            LiteralValue::Bool(true),
+            LiteralValue::Null,
+        ];
+        for (column_type, values) in &samples {
+            for op in [
+                CompareOp::Eq,
+                CompareOp::Ne,
+                CompareOp::Lt,
+                CompareOp::Le,
+                CompareOp::Gt,
+                CompareOp::Ge,
+            ] {
+                for literal in &literals {
+                    let can_match = values.iter().any(|v| compare_values(v, &op, literal));
+                    let accepted = check_comparison("c", Some(*column_type), &op, literal).is_ok();
+                    assert_eq!(accepted, can_match, "{column_type:?} {op:?} {literal:?}");
+                }
+            }
+        }
     }
 }

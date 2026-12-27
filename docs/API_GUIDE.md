@@ -149,7 +149,10 @@ let indices = table.filter_expr("score >= 90 AND name != 'Test'")?;
 
 Supported expression features are `=`, `!=`, `<`, `>`, `<=`, `>=`, `AND`,
 `OR`, `NOT`, parentheses, `IS NULL`, and `IS NOT NULL`. Comparisons with NULL
-are false.
+are false, and `NOT` only inverts that. Parentheses and `NOT` may nest up to
+`expr::MAX_EXPR_NESTING` (128) levels; deeper input is an error. An unknown
+column reads as NULL; `expr::check_expr` rejects those and comparisons that can
+never match.
 
 ## Serialization
 

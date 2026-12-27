@@ -92,13 +92,15 @@ with_status = users.add_computed_column(
 ranked = users.sort("age", descending=True)
 ```
 
-For expressions that do not need a Python callback:
+When the predicate does not need Python, pass an expression instead. It is
+evaluated in Rust and the view stays live in the same way:
 
 ```python
-indices = users.filter_expr("age IS NOT NULL AND age >= 18")
+adults = users.filter("age >= 18")
 ```
 
-`filter_expr` returns base-row indices, while `filter` returns a `FilterView`.
+`users.filter_expr("age >= 18")` returns the matching base-row indices once
+instead of a `FilterView`.
 
 ## Join and aggregate
 

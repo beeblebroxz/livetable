@@ -1,7 +1,8 @@
 # Live Expression Filters in Python: Design
 
 **Date:** 2026-12-27
-**Status:** Draft, awaiting review
+**Status:** Implemented 2026-12-27, with one change: no comparison limit (see
+[Size limits](#size-limits))
 **Goal:** `table.filter("amount >= 1000")` returns a live `FilterView` whose
 predicate runs in Rust, with the same `tick()` and chaining behaviour as a
 filter built from a lambda.
@@ -157,6 +158,13 @@ caught but a type mismatch is not. See Non-goals.
 An expression filter cannot fail during `tick()` because of its predicate.
 
 ### Size limits
+
+> **Changed during implementation.** A 4,096-term chain overflowed a 512 KB
+> stack in a debug build. Instead of a lower limit, `parse_expr` now joins
+> `AND`/`OR` chains into balanced trees, so depth grows with the logarithm of
+> the length and long chains need no limit. Only the 128-level nesting limit
+> shipped. The rest of this section, decision 4's plural "limits", and the
+> last risk describe the original plan.
 
 `parse_expr` returns an error, raised as `ValueError`, beyond either limit:
 

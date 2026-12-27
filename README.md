@@ -138,7 +138,7 @@ for row in table:     # Iteration
 ### Views
 | View | Method | Description |
 |------|--------|-------------|
-| `FilterView` | `table.filter()` | Filter rows with Python lambdas |
+| `FilterView` | `table.filter()` | Filter rows with an expression string or a Python callable |
 | `ProjectionView` | `table.select()` | Select specific columns |
 | `ComputedView` | `table.add_computed_column()` | Add calculated columns |
 | `JoinView` | `table.join()` | LEFT/INNER/RIGHT/FULL joins (single or composite keys) |
@@ -195,10 +195,13 @@ projection and computed views use version-checked rebuilds. See the
 
 ### Filtering
 ```python
-# Lambda filter
+# Expression filter: a live view, evaluated in Rust without a Python callback
+high_scorers = table.filter("score >= 90 AND name != 'Test'")
+
+# Callable filter: a live view that can run any Python
 high_scorers = table.filter(lambda row: row["score"] is not None and row["score"] >= 90)
 
-# Expression filter (evaluated in Rust without a Python callback)
+# One-off list of matching row indices, same expression syntax
 indices = table.filter_expr("score >= 90 AND name != 'Test'")
 # Supports: =, !=, <, >, <=, >=, AND, OR, NOT, IS NULL, IS NOT NULL
 ```

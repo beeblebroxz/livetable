@@ -17,5 +17,5 @@ paths:
 - `Table::from_json`/`from_csv` infer each column's type by scanning all rows and unifying (INT32 → INT64 → FLOAT64, DATE → DATETIME, date-ish ⊔ plain string → STRING; all-null/empty → STRING); values are then converted against the inferred schema, not in isolation. JSON rejects incompatible mixes (number + string) at inference with a clear error; CSV falls back to STRING since every CSV value is a string at heart.
 - Interned string buffers (`ColumnData::StringIds`) use `NULL_STRING_ID` (u32::MAX) as null sentinel — never use 0
 - `Column::check_value_type(&value)` validates without consuming — use before batch mutations
-- Expression parser (`expr.rs`): Lexer has `input: Vec<char>` + `pos: usize`, supports negative literals
-- `filter_expr` uses SQL NULL semantics: all comparisons with NULL return false, use IS NULL/IS NOT NULL
+- Expression parser (`expr.rs`): Lexer has `input: Vec<char>` + `pos: usize`, supports negative literals. `parse_expr` limits nesting to `MAX_EXPR_NESTING` and joins AND/OR chains into balanced trees (`balanced`); a left-deep tree overflows the stack on long generated chains, in evaluation and in drop
+- Expressions are two-valued: all comparisons with NULL return false (use IS NULL/IS NOT NULL), and `NOT` inverts that, so `NOT x > 1` keeps NULL rows, unlike SQL. `filter_expr` reads an unknown column as NULL; `check_expr` must reject exactly the comparisons `compare_values` always answers false

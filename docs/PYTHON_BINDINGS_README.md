@@ -135,10 +135,31 @@ leave the previously published index and change history intact for retry.
 
 ### ✅ Expression-Based Filtering
 
-Use string expressions to evaluate predicates in Rust without a Python callback:
+Use string expressions to evaluate predicates in Rust without a Python callback.
+Pass one to `filter()` for a live `FilterView`, which updates on `tick()` and
+chains like any other filter:
 
 ```python
-# Expression-based filter - returns list of matching row indices
+top = table.filter("score >= 90 AND name != 'Test'")
+ranked = top.sort("score", descending=True)
+```
+
+A live filter is checked when it is created. These raise `ValueError`:
+
+- a syntax error, or a column that does not exist;
+- a literal the column's type can never match, such as `age = 'x'`;
+- any comparison of a DATE or DATETIME column (`IS NULL` works; use a callable
+  to compare dates), and `<`/`>` on a BOOL column;
+- a comparison with `NULL` (use `IS NULL`).
+
+Over a join, column types are not known, so only the column name and `NULL`
+checks apply.
+
+`filter_expr()` takes the same syntax and returns matching row indices once. It
+does not check columns or types: an unknown column reads as NULL.
+
+```python
+# Returns a list of matching row indices
 indices = table.filter_expr("score >= 90 AND name != 'Test'")
 
 # Supported operators:
@@ -160,8 +181,15 @@ for idx in indices:
     print(f"{row['name']}: {row['score']}")
 ```
 
-Measure both forms on representative data; relative performance depends on
-expression complexity and Python/Rust boundary costs.
+Comparisons with NULL are false, and `NOT` only inverts that. So
+`NOT score > 90` keeps rows whose score is NULL, unlike SQL; write
+`score IS NOT NULL AND NOT score > 90` to drop them.
+
+Parentheses and `NOT` may nest up to 128 levels; deeper expressions raise
+`ValueError`. Columns whose names are not plain identifiers need a callable.
+
+See [Performance](PERFORMANCE_COMPARISON.md) for expression and callable
+timings, and measure on representative data.
 
 ### ✅ Projection Views
 
@@ -755,7 +783,7 @@ Create a new table.
 - `table[start:stop:step]` - Row slicing
 - `table["column"]` - Read one entire column as a list
 - `display()` - Get formatted table info
-- `filter(predicate: callable) -> FilterView` - Create filtered view
+- `filter(predicate: str | callable) -> FilterView` - Create a live filtered view from an expression or a callable
 - `filter_expr(expression: str) -> list[int]` - Evaluate an expression in Rust and return base-row indices
 - `select(columns: list[str]) -> ProjectionView` - Create projection
 - `add_computed_column(name: str, fn: callable) -> ComputedView` - Add computed column
@@ -866,7 +894,8 @@ joined = livetable.JoinView("j", sales, targets,
 - `sync()` - Incremental update after table changes; returns True when joined
   rows or values changed, including edits to non-key columns
 - `refresh()` - Full rebuild
-- `filter(predicate)` - FilterView over the joined rows. The predicate receives
+- `filter(predicate)` - FilterView over the joined rows, from an expression
+  (`"right_score >= 90"`) or a callable. A callable receives
   each row as `joined[i]` returns it: right columns prefixed `"right_"`, and
   `None` for every column of an unmatched side
 - `sort(by, descending=None)` - SortedView over the joined rows (same

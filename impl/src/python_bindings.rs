@@ -7,7 +7,7 @@ use pyo3::exceptions::{PyIndexError, PyKeyError, PyTypeError, PyValueError};
 /// This module provides Python-friendly APIs for the Rust implementation,
 /// allowing Python code to use the high-performance Rust table system.
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PySlice};
+use pyo3::types::{PyDict, PyList, PySlice, PyString};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
@@ -154,11 +154,56 @@ fn register_on_roots(
     }
 }
 
+/// What a Python filter evaluates per row: a Python callable, or an expression
+/// evaluated in Rust. Only the callable can fail or re-enter the parent.
+enum FilterPredicate {
+    Python(PyObject),
+    Expr(crate::expr::Expr),
+}
+
+impl FilterPredicate {
+    /// A string is an expression, checked against the parent's columns; any
+    /// other callable is a Python predicate.
+    fn from_py(
+        py: Python,
+        predicate: PyObject,
+        parent: &dyn crate::readable::ReadableTable,
+    ) -> PyResult<Self> {
+        let bound = predicate.bind(py);
+        if let Ok(text) = bound.downcast::<PyString>() {
+            let expr = crate::expr::parse_expr(&text.extract::<String>()?)
+                .map_err(PyValueError::new_err)?;
+            let columns: Vec<_> = parent
+                .column_names()
+                .into_iter()
+                .enumerate()
+                .map(|(index, name)| (name, parent.column_type(index)))
+                .collect();
+            crate::expr::check_expr(&expr, &columns).map_err(PyValueError::new_err)?;
+            return Ok(FilterPredicate::Expr(expr));
+        }
+        if !bound.is_callable() {
+            return Err(PyTypeError::new_err(
+                "filter() takes an expression string or a callable",
+            ));
+        }
+        Ok(FilterPredicate::Python(predicate))
+    }
+}
+
+/// A full scan's matching parent rows, with the parent position it reflects.
+struct FilterScan {
+    indices: Vec<usize>,
+    /// The parent changeset's (generation, total length), if it exposes one.
+    cursor: Option<(u64, usize)>,
+    version: u64,
+}
+
 /// Inner state for PyFilterView that can be shared with the view registry
 struct PyFilterViewInner {
     /// The filtered parent: a root table or a view such as a join.
     parent: Rc<RefCell<dyn crate::readable::ReadableTable>>,
-    predicate: PyObject,
+    predicate: FilterPredicate,
     indices: Vec<usize>,
     output_changes: crate::changeset::Changeset,
     last_parent_version: u64,
@@ -192,17 +237,54 @@ fn call_predicate_bool(
 }
 
 impl PyFilterViewInner {
-    fn evaluate(&self, py: Python, row: &HashMap<String, RustColumnValue>) -> PyResult<bool> {
-        let dict = PyDict::new_bound(py);
-        for (key, value) in row {
-            dict.set_item(key, column_value_to_py(py, value)?)?;
+    /// Evaluate one row read from the parent at `version`. A callable that
+    /// mutated the parent is an error.
+    fn evaluate(
+        &self,
+        py: Python,
+        row: &HashMap<String, RustColumnValue>,
+        version: u64,
+    ) -> PyResult<bool> {
+        match &self.predicate {
+            FilterPredicate::Expr(expr) => Ok(crate::expr::eval_expr(expr, row)),
+            FilterPredicate::Python(predicate) => {
+                let dict = PyDict::new_bound(py);
+                for (key, value) in row {
+                    dict.set_item(key, column_value_to_py(py, value)?)?;
+                }
+                let matched = call_predicate_bool(predicate, py, dict)?;
+                self.check_parent_version(version)?;
+                Ok(matched)
+            }
         }
-        call_predicate_bool(&self.predicate, py, dict)
     }
 
     /// Rebuild atomically: callback failures preserve the previous index and
     /// output history, allowing callers to correct the predicate and retry.
     fn refresh(&mut self, py: Python) -> PyResult<()> {
+        let scan = match &self.predicate {
+            FilterPredicate::Python(_) => self.scan_rows(py)?,
+            FilterPredicate::Expr(expr) => self.scan_expr(expr)?,
+        };
+        self.indices = scan.indices;
+        self.output_changes.invalidate();
+        // A parent without history (a stale join) gives no cursor: the next
+        // sync refreshes once the parent has synchronized.
+        match scan.cursor {
+            Some((generation, total)) => {
+                self.last_synced_generation = generation;
+                self.last_processed_change_count = total;
+            }
+            None => self.last_processed_change_count = usize::MAX,
+        }
+        self.last_parent_version = scan.version;
+        self.sync_count += 1;
+        Ok(())
+    }
+
+    /// Scan for a callable: copy the rows out first, because the callable may
+    /// re-enter the parent.
+    fn scan_rows(&self, py: Python) -> PyResult<FilterScan> {
         let (rows, cursor, version) = {
             let parent = self.parent.borrow();
             let rows = (0..parent.len())
@@ -216,26 +298,44 @@ impl PyFilterViewInner {
         };
         let mut indices = Vec::new();
         for (index, row) in rows.iter().enumerate() {
-            if self.evaluate(py, row)? {
+            if self.evaluate(py, row, version)? {
                 indices.push(index);
             }
-            self.check_parent_version(version)?;
         }
-        self.check_parent_version(version)?;
-        self.indices = indices;
-        self.output_changes.invalidate();
-        // A parent without history (a stale join) gives no cursor: the next
-        // sync refreshes once the parent has synchronized.
-        match cursor {
-            Some((generation, total)) => {
-                self.last_synced_generation = generation;
-                self.last_processed_change_count = total;
+        Ok(FilterScan {
+            indices,
+            cursor,
+            version,
+        })
+    }
+
+    /// Scan for an expression: no Python runs, so keep the parent borrowed and
+    /// read only the columns the expression reaches.
+    fn scan_expr(&self, expr: &crate::expr::Expr) -> PyResult<FilterScan> {
+        let parent = self.parent.borrow();
+        let failure = RefCell::new(None);
+        let mut indices = Vec::new();
+        for index in 0..parent.len() {
+            let matched = crate::expr::eval_expr_fast(expr, &|column: &str| {
+                parent
+                    .get_value(index, column)
+                    .map_err(|error| *failure.borrow_mut() = Some(error))
+                    .ok()
+            });
+            if let Some(error) = failure.take() {
+                return Err(PyValueError::new_err(error));
             }
-            None => self.last_processed_change_count = usize::MAX,
+            if matched {
+                indices.push(index);
+            }
         }
-        self.last_parent_version = version;
-        self.sync_count += 1;
-        Ok(())
+        Ok(FilterScan {
+            indices,
+            cursor: parent
+                .changeset()
+                .map(|cs| (cs.generation(), cs.total_len())),
+            version: parent.version(),
+        })
     }
 
     fn check_parent_version(&self, expected: u64) -> PyResult<()> {
@@ -296,11 +396,7 @@ impl PyFilterViewInner {
                     .get_row(index)
                     .map_err(PyValueError::new_err)
             },
-            |row| {
-                let matched = self.evaluate(py, row)?;
-                self.check_parent_version(version)?;
-                Ok(matched)
-            },
+            |row| self.evaluate(py, row, version),
         )?;
         self.check_parent_version(version)?;
         let modified = apply_filter_changes(&mut self.indices, &mut self.output_changes, prepared);
@@ -871,7 +967,12 @@ impl PyTable {
         output
     }
 
-    /// Create a filter view (auto-registered for tick() propagation)
+    /// Create a live filter view (auto-registered for tick() propagation).
+    ///
+    /// `predicate` is a callable taking a row dict, or an expression string in
+    /// the `filter_expr` syntax, which is evaluated in Rust. An expression
+    /// naming an unknown column, or comparing a column with a literal it can
+    /// never match, raises ValueError.
     fn filter(&self, predicate: PyObject) -> PyResult<PyFilterView> {
         let view = PyFilterView::new(self.clone(), predicate)?;
 
@@ -896,7 +997,8 @@ impl PyTable {
     /// - Parentheses: `(score > 90) AND (age >= 18)`
     /// - NULL checks: `column IS NULL`, `column IS NOT NULL`
     ///
-    /// Returns a list of matching row indices.
+    /// Returns a list of matching row indices. For a view that updates on
+    /// tick(), pass the expression to filter() instead.
     ///
     /// Example:
     ///     indices = table.filter_expr("score > 90 AND name != 'Bob'")
@@ -1702,6 +1804,8 @@ impl PyFilterView {
         roots: Vec<PyTable>,
         predicate: PyObject,
     ) -> PyResult<Self> {
+        let predicate =
+            Python::with_gil(|py| FilterPredicate::from_py(py, predicate, &*parent.borrow()))?;
         let inner = Rc::new(RefCell::new(PyFilterViewInner {
             parent,
             predicate,
@@ -2190,7 +2294,8 @@ impl PyJoinView {
         self.inner.borrow_mut().sync()
     }
 
-    /// Filter joined rows with a Python predicate. The predicate receives the
+    /// Filter joined rows with an expression string or a callable, as in
+    /// `Table.filter`. Expressions name columns, and a callable receives the
     /// row as `joined[i]` returns it (right columns prefixed `right_`, `None`
     /// for an unmatched side). Registered for tick() on both joined tables.
     fn filter(&self, predicate: PyObject) -> PyResult<PyFilterView> {
