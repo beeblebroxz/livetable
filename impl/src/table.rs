@@ -605,8 +605,8 @@ impl Table {
             let value = row.get(col_name).unwrap().clone();
             if let Err(e) = self.columns[i].insert(index, value) {
                 // Roll back every column that already inserted.
-                for j in 0..i {
-                    let _ = self.columns[j].delete(index);
+                for column in &mut self.columns[..i] {
+                    let _ = column.delete(index);
                 }
                 return Err(format!("Column '{}': {}", col_name, e));
             }
